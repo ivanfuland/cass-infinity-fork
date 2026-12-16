@@ -48,7 +48,7 @@ const CONTRACTS: &[DependencyContract] = &[
         crate_package_name: "franken-agent-detection",
         manifest_package_field: None,
         expected_git: "https://github.com/ivanfuland/my_franken_agent_detection",
-        expected_rev: "04ef3f084a0c034a1ed53b4edafd4cab517f8552",
+        expected_rev: "78221e3ecb194c4cf0dd1b1358e8f4a4d1612a59",
         expected_version: "0.1.10",
         expected_features: &[
             "antigravity-db",
