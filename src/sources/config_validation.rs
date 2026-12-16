@@ -649,6 +649,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![local("a", &["~/.claude/projects"])],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&cfg, &ctx_full_tooling());
         assert!(v.valid);
@@ -661,6 +662,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![ssh("laptop", Some("me@laptop"), &["~/.claude/projects"], 1)],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&cfg, &ctx_full_tooling());
         assert!(v.valid, "{:?}", v.issues);
@@ -673,6 +675,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![ssh("laptop", None, &["~/x"], 1)],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&cfg, &ctx_full_tooling());
         assert!(!v.valid);
@@ -694,6 +697,7 @@ mod tests {
         let local_cfg = SourcesConfig {
             sources: vec![local("a", &["~/x"])],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&local_cfg, &no_tooling);
         assert_eq!(
@@ -707,6 +711,7 @@ mod tests {
         let ssh_cfg = SourcesConfig {
             sources: vec![ssh("laptop", Some("me@laptop"), &["~/x"], 1)],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&ssh_cfg, &no_tooling);
         assert_eq!(
@@ -721,6 +726,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![ssh("laptop", Some("me@laptop"), &["~/x"], 0)],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&cfg, &ctx_full_tooling());
         let issue = v
@@ -749,6 +755,7 @@ mod tests {
                 local("dup", &["~/c"]),
             ],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&cfg, &ctx_full_tooling());
         // Two extra duplicates beyond the first.
@@ -761,6 +768,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![local("a", &[])],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&cfg, &ctx_full_tooling());
         let issue = v
@@ -776,6 +784,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![local("a", &["~/x"])],
             disabled_agents: vec!["claude".to_string(), "not_a_real_agent".to_string()],
+            session_allowlist_file: None,
         };
         // No known set: skip the check.
         let v = validate_sources_config(&cfg, &ctx_full_tooling());
@@ -801,6 +810,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![local("a", &["~/x"])],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let ctx = ConfigValidationContext {
             orphaned_temp_files: 2,
@@ -843,6 +853,7 @@ mod tests {
         let cfg = SourcesConfig {
             sources: vec![ssh("laptop", None, &["~/x"], 0)],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let v = validate_sources_config(&cfg, &ConfigValidationContext::default());
         let json = serde_json::to_string(&v).expect("serialize");
@@ -863,6 +874,7 @@ mod tests {
                 ssh("edit", Some("me@h"), &["~/e"], 1),
             ],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let after = SourcesConfig {
             sources: vec![
@@ -871,6 +883,7 @@ mod tests {
                 local("new", &["~/n"]),
             ],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let m = diff_configs(&before, &after);
         assert_eq!(m.added, 1);
@@ -900,10 +913,12 @@ mod tests {
         let before = SourcesConfig {
             sources: vec![local("a", &["~/a"])],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let after = SourcesConfig {
             sources: vec![local("a", &["~/a"]), local("b", &["~/b"])],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let m = diff_configs(&before, &after);
         assert_eq!(m.added, 1);
@@ -917,6 +932,7 @@ mod tests {
         let before = SourcesConfig {
             sources: vec![local("a", &["~/a"])],
             disabled_agents: vec![],
+            session_allowlist_file: None,
         };
         let after = SourcesConfig::default();
         let m = diff_configs(&before, &after);
