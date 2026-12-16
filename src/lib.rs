@@ -70017,6 +70017,7 @@ paths = ["~/.claude/projects"]
         SourcesConfig {
             sources: vec![work_laptop, stale_server, retired_laptop],
             disabled_agents: Vec::new(),
+            session_allowlist_file: None,
         }
         .save_to(&config_path)
         .expect("write fixture sources config");
@@ -70270,6 +70271,7 @@ paths = ["~/.claude/projects"]
         SourcesConfig {
             sources: vec![healthy],
             disabled_agents: Vec::new(),
+            session_allowlist_file: None,
         }
         .save_to(&config_path)
         .expect("write fixture sources config");
@@ -70353,6 +70355,7 @@ paths = ["~/.claude/projects"]
         SourcesConfig {
             sources: vec![source],
             disabled_agents: Vec::new(),
+            session_allowlist_file: None,
         }
         .save_to(&config_path)
         .expect("write fixture sources config");
@@ -70551,6 +70554,7 @@ paths = ["~/.claude/projects"]
         SourcesConfig {
             sources: vec![source],
             disabled_agents: Vec::new(),
+            session_allowlist_file: None,
         }
         .save_to(&config_path)
         .expect("write fixture sources config");
@@ -91546,6 +91550,10 @@ fn run_index_with_data(
             map.insert(
                 "sources_config_error".to_string(),
                 serde_json::json!(stats.sources_config_error),
+            );
+            map.insert(
+                "session_allowlist_skipped".to_string(),
+                serde_json::json!(stats.session_allowlist_skipped),
             );
             map.insert(
                 "indexing_stats".to_string(),

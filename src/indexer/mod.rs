@@ -64,7 +64,7 @@ use crate::search::asset_state::{SearchMaintenanceJobKind, SearchMaintenanceMode
 #[cfg(test)]
 use crate::search::vector_index::{ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL, ROLE_USER};
 
-use crate::sources::config::{Platform, SourceDefinition, SourcesConfig};
+use crate::sources::config::{ConfigError, Platform, SessionAllowlist, SourceDefinition, SourcesConfig};
 use crate::sources::provenance::{LOCAL_SOURCE_ID, Origin, Source, SourceKind};
 use crate::sources::sync::{mirror_path_under, mirror_root_for, path_to_safe_dirname};
 use crate::storage::sqlite::{
@@ -1016,6 +1016,9 @@ pub struct IndexingStats {
     /// actually re-judged contributes; the total always equals the map's sum.
     pub recall_uncovered_total: u64,
     pub recall_uncovered_by_reason: BTreeMap<String, u64>,
+    /// Number of candidate conversations skipped by `session_allowlist_file` during this run.
+    #[serde(default)]
+    pub session_allowlist_skipped: u64,
 }
 
 /// Task10: fold one successful input's uncovered counts into the run's map.
@@ -7902,6 +7905,9 @@ fn spawn_connector_producer(
                 if should_skip_subagent_source(&conversation.source_path) {
                     return Ok(());
                 }
+                if should_skip_by_session_allowlist(name, conversation.external_id.as_deref()) {
+                    return Ok(());
+                }
                 let source_kind = capture_source_kind_for(name, conversation.source_path.clone());
                 match prepare_conversation_for_ingest(&config.data_dir, name, conn.as_ref(), &local_origin, &IngestIdentity::local(), None, source_kind, conversation) {
                     Ok(prepared) => batch_sender.push(prepared),
@@ -8060,6 +8066,9 @@ fn spawn_connector_producer(
                     return Ok(());
                 }
                 if should_skip_subagent_source(&conversation.source_path) {
+                    return Ok(());
+                }
+                if should_skip_by_session_allowlist(name, conversation.external_id.as_deref()) {
                     return Ok(());
                 }
                 let source_kind = capture_source_kind_for(name, conversation.source_path.clone());
@@ -9082,6 +9091,9 @@ fn run_batch_index_with_connector_factories(
                                 )
                             });
                             for conv in local_convs {
+                                if should_skip_by_session_allowlist(name, conv.external_id.as_deref()) {
+                                    continue;
+                                }
                                 let source_kind = capture_source_kind_for(name, conv.source_path.clone());
                                 match prepare_conversation_for_ingest(&data_dir, name, conn.as_ref(), &local_origin, &IngestIdentity::local(), None, source_kind, conv) {
                                     Ok(prepared) => convs.push(prepared),
@@ -9171,6 +9183,9 @@ fn run_batch_index_with_connector_factories(
                                     )
                                 });
                                 for conv in remote_convs {
+                                    if should_skip_by_session_allowlist(name, conv.external_id.as_deref()) {
+                                        continue;
+                                    }
                                     let source_kind = capture_source_kind_for(name, conv.source_path.clone());
                                     match prepare_conversation_for_ingest(&data_dir, name, conn.as_ref(), &root.origin, &ingest_identity_for_root(root, scan_roots_meta), Some(root), source_kind, conv) {
                                         Ok(prepared) => convs.push(prepared),
@@ -10342,6 +10357,9 @@ fn run_local_root_scan_inner(
         if should_skip_subagent_source(&conversation.source_path) {
             return Ok(());
         }
+        if should_skip_by_session_allowlist(connector_name, conversation.external_id.as_deref()) {
+            return Ok(());
+        }
         if let Err(error) = on_conversation(&plan.root, &plan.meta, conversation) {
             fatal = Some(error);
             return Err(anyhow::anyhow!("scan root callback failed"));
@@ -10717,6 +10735,7 @@ pub fn run_index(
     // 前的同名调用。
     reset_last_index_run_counters();
     reset_scan_invocations();
+    let _session_allowlist_guard = install_active_session_allowlist_from_config()?;
     // Analytics tables are derived assets and can be rebuilt by doctor/rebuild
     // flows. Keep routine indexing focused on the canonical conversation store
     // and lexical assets; set CASS_INLINE_ANALYTICS_UPDATES=1 to restore the
@@ -12219,6 +12238,14 @@ pub fn run_index(
         let (scan_roots_missing, sources_config_error) = last_index_configured_source_snapshot();
         stats.scan_roots_missing = scan_roots_missing;
         stats.sources_config_error = sources_config_error;
+        stats.session_allowlist_skipped = last_index_session_allowlist_skipped();
+    }
+    let allowlist_skipped = last_index_session_allowlist_skipped();
+    if allowlist_skipped > 0 {
+        tracing::info!(
+            session_allowlist_skipped = allowlist_skipped,
+            "session allowlist skipped non-enrolled sessions"
+        );
     }
 
     if targeted_watch_once_only_run {
@@ -17210,6 +17237,9 @@ fn reindex_paths_with_semantic_delta(
                 explicit_watch_once_runtime_failures += 1;
                 continue;
             }
+            if should_skip_by_session_allowlist(kind.slug(), conv.external_id.as_deref()) {
+                continue;
+            }
             let source_kind = capture_source_kind_for(kind.slug(), conv.source_path.clone());
             match prepare_conversation_for_ingest(&opts.data_dir, kind.slug(), conn.as_ref(), &root.origin, &watch_root_identity, Some(&root), source_kind, conv) {
                 Ok(prepared) => prepared_convs.push(prepared),
@@ -18986,6 +19016,7 @@ fn refresh_run_counters_in_stats(opts: &IndexOptions) {
         let (scan_roots_missing, sources_config_error) = last_index_configured_source_snapshot();
         stats.scan_roots_missing = scan_roots_missing;
         stats.sources_config_error = sources_config_error;
+        stats.session_allowlist_skipped = last_index_session_allowlist_skipped();
     }
 }
 
@@ -19016,6 +19047,101 @@ pub(crate) fn last_index_capture_counters_snapshot() -> (u64, u64) {
 /// snapshot. The boundary is what keeps that honest -- without the reset at
 /// `run_index` entry, the next run in the same process would inherit this one's
 /// list.
+static SESSION_ALLOWLIST_SKIPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static ACTIVE_SESSION_ALLOWLIST: std::sync::RwLock<Option<Arc<SessionAllowlist>>> =
+    std::sync::RwLock::new(None);
+
+struct ActiveSessionAllowlistGuard {
+    previous: Option<Arc<SessionAllowlist>>,
+}
+
+impl ActiveSessionAllowlistGuard {
+    fn install(allowlist: Option<Arc<SessionAllowlist>>) -> Self {
+        let mut slot = ACTIVE_SESSION_ALLOWLIST
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::mem::replace(&mut *slot, allowlist);
+        Self { previous }
+    }
+}
+
+impl Drop for ActiveSessionAllowlistGuard {
+    fn drop(&mut self) {
+        let mut slot = ACTIVE_SESSION_ALLOWLIST
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = self.previous.take();
+    }
+}
+
+fn load_active_session_allowlist_for_index() -> Result<Option<Arc<SessionAllowlist>>> {
+    if dotenvy::var("CASS_IGNORE_SOURCES_CONFIG").is_ok() {
+        return Ok(None);
+    }
+    match SourcesConfig::load() {
+        Ok(config) => match config.load_session_allowlist() {
+            Ok(Some(allowlist)) => {
+                tracing::info!(
+                    allowlist_path = %allowlist.source_path().display(),
+                    enrolled_entries = allowlist.entry_count(),
+                    "session allowlist active for indexing"
+                );
+                Ok(Some(Arc::new(allowlist)))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        },
+        Err(ConfigError::SessionAllowlist(msg)) => {
+            Err(anyhow::anyhow!("Session allowlist error: {msg}"))
+        }
+        Err(err) => {
+            let mentions_allowlist = SourcesConfig::config_path()
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .is_some_and(|raw| raw.contains("session_allowlist_file"));
+            if mentions_allowlist {
+                Err(anyhow::anyhow!(
+                    "sources.toml referencing session_allowlist_file failed to load: {err}"
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn install_active_session_allowlist_from_config() -> Result<ActiveSessionAllowlistGuard> {
+    let allowlist = load_active_session_allowlist_for_index()?;
+    Ok(ActiveSessionAllowlistGuard::install(allowlist))
+}
+
+fn has_active_session_allowlist() -> bool {
+    ACTIVE_SESSION_ALLOWLIST
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
+fn should_skip_by_session_allowlist(agent_slug: &str, external_id: Option<&str>) -> bool {
+    let guard = ACTIVE_SESSION_ALLOWLIST
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(allowlist) = guard.as_ref() else {
+        return false;
+    };
+    if allowlist.allows(agent_slug, external_id) {
+        false
+    } else {
+        SESSION_ALLOWLIST_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+pub(crate) fn last_index_session_allowlist_skipped() -> u64 {
+    SESSION_ALLOWLIST_SKIPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static SCAN_ROOTS_MISSING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static SOURCES_CONFIG_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -19076,6 +19202,7 @@ pub(crate) fn reset_last_index_run_counters() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+    SESSION_ALLOWLIST_SKIPPED.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// PR6 T5 (任务书 #126): how many connector scan invocations this run has
@@ -20228,6 +20355,13 @@ fn capture_connector_sources_before_parse(
     since_ts: Option<i64>,
     active_source_filter: &ActiveSessionSourceFilter,
 ) {
+    if has_active_session_allowlist() {
+        tracing::debug!(
+            provider,
+            "skipping pre-parse raw-mirror capture while session_allowlist_file is active; admitted sessions capture in prepare_conversation_for_ingest"
+        );
+        return;
+    }
     match connector.discover_source_files(ctx) {
         Ok(sources) if !sources.is_empty() => {
             capture_discovered_sources_before_parse(&sources, data_dir, provider, active_source_filter);
@@ -20268,6 +20402,13 @@ fn capture_discovered_sources_before_parse(
     provider: &str,
     active_source_filter: &ActiveSessionSourceFilter,
 ) {
+    if has_active_session_allowlist() {
+        tracing::debug!(
+            provider,
+            "skipping pre-parse discovered raw-mirror capture while session_allowlist_file is active"
+        );
+        return;
+    }
     let primary_source_count = sources.iter().filter(|source| {
         source.role == crate::connectors::DiscoveredSourceRole::PrimarySessionLog
     }).count();
@@ -20429,6 +20570,13 @@ fn capture_scan_sources_before_parse(
     since_ts: Option<i64>,
     active_source_filter: &ActiveSessionSourceFilter,
 ) {
+    if has_active_session_allowlist() {
+        tracing::debug!(
+            provider,
+            "skipping pre-parse scan raw-mirror capture while session_allowlist_file is active"
+        );
+        return;
+    }
     for capture_root in preparse_capture_roots(provider, root, since_ts) {
         capture_scan_root_file_before_parse(
             data_dir,
@@ -43794,10 +43942,10 @@ mod task35_watch_routing_tests {
     #[test]
     fn explicit_watch_once_connector_hint_recognizes_antigravity_cli() {
         let agy_full = Path::new(
-            "/tmp/sandbox/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript_full.jsonl",
+            "/tmp/sandbox/.gemini/antigravity-cli/brain/44444444-4444-4444-8444-999999999999/.system_generated/logs/transcript_full.jsonl",
         );
         let agy_compact = Path::new(
-            "/tmp/sandbox/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl",
+            "/tmp/sandbox/.gemini/antigravity-cli/brain/44444444-4444-4444-8444-999999999999/.system_generated/logs/transcript.jsonl",
         );
         let gemini = Path::new("/tmp/sandbox/.gemini/tmp/deadbeef/chats/session-1.json");
         assert_eq!(
@@ -43812,5 +43960,36 @@ mod task35_watch_routing_tests {
             explicit_watch_once_connector_hint(gemini),
             Some(ConnectorKind::Gemini)
         );
+    }
+
+    #[test]
+    fn session_allowlist_gate_skips_unlisted_sessions_and_counts_skips() {
+        reset_last_index_run_counters();
+        let allowlist = SessionAllowlist::parse_jsonl(
+            concat!(
+                r#"{"agent":"antigravity","session_id":"11111111-1111-4111-8111-111111111111"}"#, "
+",
+                r#"{"agent":"codex","session_id":"44444444-4444-4444-8444-444444444444"}"#, "
+",
+            ),
+            PathBuf::from("inline.jsonl"),
+        )
+        .unwrap();
+        let _guard = ActiveSessionAllowlistGuard::install(Some(Arc::new(allowlist)));
+
+        assert!(!should_skip_by_session_allowlist(
+            "antigravity",
+            Some("11111111-1111-4111-8111-111111111111")
+        ));
+        assert!(!should_skip_by_session_allowlist(
+            "codex",
+            Some("2026/12/14/rollout-2026-12-14T19-07-43-44444444-4444-4444-8444-444444444444")
+        ));
+        assert!(should_skip_by_session_allowlist(
+            "pi_agent",
+            Some("22222222-2222-4222-8222-222222222222")
+        ));
+        assert!(should_skip_by_session_allowlist("claude_code", None));
+        assert_eq!(last_index_session_allowlist_skipped(), 2);
     }
 }

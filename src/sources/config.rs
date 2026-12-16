@@ -112,6 +112,9 @@ pub enum ConfigError {
 
     #[error("Validation error: {0}")]
     Validation(String),
+
+    #[error("Session allowlist error: {0}")]
+    SessionAllowlist(String),
 }
 
 /// Root configuration containing all source definitions.
@@ -125,6 +128,219 @@ pub struct SourcesConfig {
     /// in configured remote mirrors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_agents: Vec<String>,
+
+    /// Optional JSONL allowlist file restricting which sessions may be ingested.
+    /// Supports `~` expansion. When configured, missing, unreadable, or malformed
+    /// files fail closed instead of falling back to full-disk indexing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_allowlist_file: Option<PathBuf>,
+}
+
+/// Positive allowlist loaded from `SourcesConfig::session_allowlist_file`.
+///
+/// Matches a candidate session if either `(agent_slug, exact external_id)` or
+/// `(agent_slug, canonical_uuid(external_id))` is enrolled.
+#[derive(Debug, Clone, Default)]
+pub struct SessionAllowlist {
+    source_path: PathBuf,
+    entry_count: usize,
+    exact_ids: std::collections::HashSet<(String, String)>,
+    canonical_uuids: std::collections::HashSet<(String, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AllowlistLine {
+    agent: String,
+    session_id: String,
+    #[serde(default)]
+    external_id: Option<String>,
+}
+
+/// Normalize agent names in allowlist files and connector slugs to a common key.
+pub fn normalize_allowlist_agent_slug(name: &str) -> String {
+    match agent_name_key(name).as_str() {
+        "claude" | "claude_code" => "claude_code".to_string(),
+        "pi" | "pi_agent" => "pi_agent".to_string(),
+        "agy" | "antigravity" => "antigravity".to_string(),
+        "codex" => "codex".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_canonical_uuid_36(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_uuid_36(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if is_canonical_uuid_36(trimmed) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Extract a canonical lowercase UUID from a connector `external_id` or `session_id`.
+///
+/// Exact observed formats:
+/// - `antigravity`: `<uuid>`
+/// - `pi_agent`: `<uuid>` (or `<timestamp>_<uuid>[.jsonl]`)
+/// - `claude_code`: `<project-dir>/<uuid>.jsonl`
+/// - `codex`: `YYYY/MM/DD/rollout-<ts>-<uuid>[.jsonl]`
+pub fn canonical_uuid_for_external_id(agent_slug: &str, raw_id: &str) -> Option<String> {
+    let agent = normalize_allowlist_agent_slug(agent_slug);
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(uuid) = extract_uuid_36(trimmed) {
+        return Some(uuid);
+    }
+
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed);
+    let stem = basename.strip_suffix(".jsonl").unwrap_or(basename);
+
+    match agent.as_str() {
+        "claude_code" => extract_uuid_36(stem),
+        "pi_agent" => {
+            if let Some(uuid) = extract_uuid_36(stem) {
+                return Some(uuid);
+            }
+            if let Some((_, tail)) = stem.rsplit_once('_') {
+                return extract_uuid_36(tail);
+            }
+            None
+        }
+        "codex" => {
+            if let Some(uuid) = extract_uuid_36(stem) {
+                return Some(uuid);
+            }
+            if stem.len() >= 37 {
+                let split = stem.len() - 36;
+                if stem.as_bytes()[split - 1] == b'-' {
+                    return extract_uuid_36(&stem[split..]);
+                }
+            }
+            None
+        }
+        _ => extract_uuid_36(stem),
+    }
+}
+
+impl SessionAllowlist {
+    /// Load and strictly validate a JSONL session allowlist file.
+    pub fn load_from_path(raw_path: &Path) -> Result<Self, ConfigError> {
+        let raw_str = raw_path.to_string_lossy();
+        if raw_str.trim().is_empty() {
+            return Err(ConfigError::SessionAllowlist(
+                "session_allowlist_file cannot be empty".to_string(),
+            ));
+        }
+        let expanded = expand_home_prefix(raw_path);
+        let content = std::fs::read_to_string(&expanded).map_err(|err| {
+            ConfigError::SessionAllowlist(format!(
+                "failed to read session_allowlist_file '{}': {err}",
+                expanded.display()
+            ))
+        })?;
+        Self::parse_jsonl(&content, expanded)
+    }
+
+    pub fn parse_jsonl(content: &str, source_path: PathBuf) -> Result<Self, ConfigError> {
+        let mut exact_ids = std::collections::HashSet::new();
+        let mut canonical_uuids = std::collections::HashSet::new();
+        let mut entry_count = 0usize;
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let entry: AllowlistLine = serde_json::from_str(trimmed).map_err(|err| {
+                ConfigError::SessionAllowlist(format!(
+                    "invalid JSONL in '{}' at line {line_no}: {err}",
+                    source_path.display()
+                ))
+            })?;
+            let agent = normalize_allowlist_agent_slug(&entry.agent);
+            if agent.is_empty() {
+                return Err(ConfigError::SessionAllowlist(format!(
+                    "empty agent in '{}' at line {line_no}",
+                    source_path.display()
+                )));
+            }
+            let session_id = entry.session_id.trim();
+            if session_id.is_empty() {
+                return Err(ConfigError::SessionAllowlist(format!(
+                    "empty session_id in '{}' at line {line_no}",
+                    source_path.display()
+                )));
+            }
+
+            exact_ids.insert((agent.clone(), session_id.to_string()));
+            if let Some(uuid) = canonical_uuid_for_external_id(&agent, session_id) {
+                canonical_uuids.insert((agent.clone(), uuid));
+            }
+            if let Some(ext) = entry.external_id.as_deref().map(str::trim) {
+                if !ext.is_empty() {
+                    exact_ids.insert((agent.clone(), ext.to_string()));
+                    if let Some(uuid) = canonical_uuid_for_external_id(&agent, ext) {
+                        canonical_uuids.insert((agent.clone(), uuid));
+                    }
+                }
+            }
+            entry_count += 1;
+        }
+
+        Ok(Self {
+            source_path,
+            entry_count,
+            exact_ids,
+            canonical_uuids,
+        })
+    }
+
+    pub fn source_path(&self) -> &Path {
+        &self.source_path
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entry_count
+    }
+
+    /// Return true iff the candidate `(agent_slug, external_id)` is allowed.
+    pub fn allows(&self, agent_slug: &str, external_id: Option<&str>) -> bool {
+        let Some(ext) = external_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let agent = normalize_allowlist_agent_slug(agent_slug);
+        if agent.is_empty() {
+            return false;
+        }
+        if self.exact_ids.contains(&(agent.clone(), ext.to_string())) {
+            return true;
+        }
+        canonical_uuid_for_external_id(&agent, ext)
+            .is_some_and(|uuid| self.canonical_uuids.contains(&(agent, uuid)))
+    }
 }
 
 /// Definition of a single source (local or remote).
@@ -738,7 +954,20 @@ impl SourcesConfig {
             }
         }
 
+        if self.session_allowlist_file.is_some() {
+            self.load_session_allowlist()?;
+        }
+
         Ok(())
+    }
+
+    /// Load the configured session allowlist file, if any.
+    /// Fails closed when configured with a missing, unreadable, or malformed file.
+    pub fn load_session_allowlist(&self) -> Result<Option<SessionAllowlist>, ConfigError> {
+        match self.session_allowlist_file.as_deref() {
+            Some(path) => SessionAllowlist::load_from_path(path).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Reject two **local** sources that register the same normalized path.
@@ -3674,5 +3903,89 @@ mod source_fidelity_tests {
             loaded.memory_files,
             ExcludedContextPaths::default().memory_files
         );
+    }
+
+    #[test]
+    fn session_allowlist_matches_all_four_connector_external_id_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowlist_path = dir.path().join("enrolled-sessions.jsonl");
+        std::fs::write(
+            &allowlist_path,
+            concat!(
+                "# comment line
+",
+                "
+",
+                r#"{"agent":"antigravity","session_id":"11111111-1111-4111-8111-111111111111","enrolled_at":"2026-12-16T00:00:00Z"}"#, "
+",
+                r#"{"agent":"pi_agent","session_id":"22222222-2222-4222-8222-222222222222"}"#, "
+",
+                r#"{"agent":"claude-code","session_id":"33333333-3333-4333-8333-333333333333"}"#, "
+",
+                r#"{"agent":"codex","session_id":"44444444-4444-4444-8444-444444444444"}"#, "
+",
+                r#"{"agent":"claude_code","session_id":"custom-exact","external_id":"-home-alice-app/custom-exact.jsonl"}"#, "
+",
+            ),
+        )
+        .unwrap();
+
+        let allowlist = SessionAllowlist::load_from_path(&allowlist_path).unwrap();
+        assert_eq!(allowlist.entry_count(), 5);
+
+        // Antigravity bare UUID
+        assert!(allowlist.allows("antigravity", Some("11111111-1111-4111-8111-111111111111")));
+        assert!(!allowlist.allows("antigravity", Some("11111111-1111-4111-8111-999999999999")));
+
+        // Pi agent bare UUID and timestamped filename stem
+        assert!(allowlist.allows("pi_agent", Some("22222222-2222-4222-8222-222222222222")));
+        assert!(allowlist.allows("pi_agent", Some("2026-12-16T02-07-31-532Z_22222222-2222-4222-8222-222222222222")));
+        assert!(!allowlist.allows("pi_agent", Some("22222222-2222-4222-8222-999999999999")));
+
+        // Claude Code <project-dir>/<uuid>.jsonl and exact external_id
+        assert!(allowlist.allows("claude_code", Some("-home-alice-work/33333333-3333-4333-8333-333333333333.jsonl")));
+        assert!(allowlist.allows("claude_code", Some("-home-alice-app/custom-exact.jsonl")));
+        assert!(!allowlist.allows("claude_code", Some("-home-alice-app/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl")));
+
+        // Codex YYYY/MM/DD/rollout-...-<uuid>
+        assert!(allowlist.allows("codex", Some("2026/12/14/rollout-2026-12-14T19-07-43-44444444-4444-4444-8444-444444444444")));
+        assert!(!allowlist.allows("codex", Some("2026/12/14/rollout-2026-12-14T19-07-43-44444444-4444-4444-8444-999999999999")));
+
+        // Cross-agent isolation and missing external_id
+        assert!(!allowlist.allows("codex", Some("11111111-1111-4111-8111-111111111111")));
+        assert!(!allowlist.allows("antigravity", None));
+        assert!(!allowlist.allows("antigravity", Some("")));
+    }
+
+    #[test]
+    fn sources_config_fails_closed_on_missing_or_malformed_session_allowlist_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_path = dir.path().join("does-not-exist.jsonl");
+        let cfg_missing = dir.path().join("sources-missing.toml");
+        std::fs::write(
+            &cfg_missing,
+            format!("session_allowlist_file = {:?}
+", missing_path.to_string_lossy()),
+        )
+        .unwrap();
+        let err = SourcesConfig::load_from(&cfg_missing).unwrap_err();
+        assert!(matches!(err, ConfigError::SessionAllowlist(_)), "unexpected error: {err}");
+
+        let bad_jsonl = dir.path().join("bad.jsonl");
+        std::fs::write(&bad_jsonl, concat!(r#"{"agent":"codex","session_id":"ok"}"#, "\n", "not-valid-json\n")).unwrap();
+        let cfg_bad = dir.path().join("sources-bad.toml");
+        std::fs::write(
+            &cfg_bad,
+            format!("session_allowlist_file = {:?}
+", bad_jsonl.to_string_lossy()),
+        )
+        .unwrap();
+        let err = SourcesConfig::load_from(&cfg_bad).unwrap_err();
+        assert!(matches!(err, ConfigError::SessionAllowlist(_)), "unexpected error: {err}");
+
+        let missing_field = dir.path().join("missing-field.jsonl");
+        std::fs::write(&missing_field, concat!(r#"{"agent":"codex","session_id":"   "}"#, "\n")).unwrap();
+        let err = SessionAllowlist::load_from_path(&missing_field).unwrap_err();
+        assert!(matches!(err, ConfigError::SessionAllowlist(_)), "unexpected error: {err}");
     }
 }
