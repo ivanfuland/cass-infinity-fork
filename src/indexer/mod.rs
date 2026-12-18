@@ -7994,7 +7994,9 @@ fn spawn_connector_producer(
                 .local_root_plans
                 .get(name)
                 .and_then(|plans| plans.configured_for(root))
-                && (plan.meta.watermarks_enabled || plan_enforces_ownership(plan))
+                && (plan.meta.watermarks_enabled
+                    || plan_enforces_ownership(plan)
+                    || plan_owned_by_other_connector(plan, name))
             {
                 let (outcome, root_succeeded, root_disconnected) = scan_one_root_for_producer(
                     conn.as_ref(),
@@ -9123,7 +9125,9 @@ fn run_batch_index_with_connector_factories(
                         // (`full_scan` source) fall through to the baseline
                         // full-root scan.
                         if let Some(plan) = plans.configured_for(root)
-                            && (plan.meta.watermarks_enabled || plan_enforces_ownership(plan))
+                            && (plan.meta.watermarks_enabled
+                                || plan_enforces_ownership(plan)
+                                || plan_owned_by_other_connector(plan, name))
                         {
                             let (outcome, root_succeeded) = batch_scan_one_root(
                                 conn.as_ref(),
@@ -9588,6 +9592,18 @@ fn plan_enforces_ownership(plan: &LocalRootPlan) -> bool {
     }
 }
 
+/// Whether `plan` belongs exclusively to a different tool's native root layout
+/// (for example, a remote mirror derived from `~/.gemini/antigravity-cli/brain`
+/// or `~/.pi/agent/sessions`). Non-owner connectors must neither discover files
+/// inside that mirror nor fall through to an un-arbitrated baseline scan, even
+/// when the owning connector currently discovers zero sessions there.
+fn plan_owned_by_other_connector(plan: &LocalRootPlan, connector_name: &str) -> bool {
+    plan.meta
+        .native_owner
+        .as_deref()
+        .is_some_and(|owner| owner != connector_name)
+}
+
 fn physical_carriers_cover_source(
     sources: &[crate::connectors::DiscoveredSourceFile],
     path: &Path,
@@ -9745,6 +9761,7 @@ fn local_root_plans(
             source_name: scan_root_meta::HOME_SOURCE_NAME.to_string(),
             watermarks_enabled: true,
             mirror_root: false,
+            native_owner: None,
         };
         let legacy_unfinished_source_locators = storage.legacy_unfinished_source_locators(
             &meta.origin_host,
@@ -9829,9 +9846,13 @@ fn build_connector_root_plans(
     let mut prepared = HashMap::new();
     if consume_ownership {
         for root in additional_scan_roots {
-            let key = (root.origin.source_id.clone(), scan_root_meta::canonicalize_root_path(&root.path));
+            let canonical_path = scan_root_meta::canonicalize_root_path(&root.path);
+            let native_owner = scan_roots_meta
+                .get(&root.origin.source_id, &canonical_path)
+                .and_then(|meta| meta.native_owner.as_deref());
+            let key = (root.origin.source_id.clone(), canonical_path);
             prepared.entry(key).or_insert_with(|| Arc::new(
-                prepare_root_ownership(data_dir, root, None, connector_factories),
+                prepare_root_ownership(data_dir, root, native_owner, connector_factories),
             ));
         }
     }
@@ -9864,6 +9885,7 @@ fn build_connector_root_plans(
                             readonly: false,
                             watermarks_enabled: false,
                             mirror_root: false,
+                            native_owner: None,
                         };
                         &temporary_meta
                     }
@@ -10084,6 +10106,21 @@ fn run_local_root_scan_inner(
     ) -> Result<()>,
 ) -> (RootScanOutcome, Option<anyhow::Error>) {
     let root_id = plan.meta.root_id.clone();
+    if plan_owned_by_other_connector(plan, connector_name) {
+        return (
+            RootScanOutcome {
+                connector: connector_name.to_string(),
+                root_id,
+                succeeded: true,
+                error: None,
+                files: Vec::new(),
+                discovered_paths: Vec::new(),
+                mirror_root: plan.meta.mirror_root,
+                watermarks_enabled: plan.meta.watermarks_enabled,
+            },
+            None,
+        );
+    }
     let discovery_ctx = crate::connectors::ScanContext::with_roots(
         data_dir.to_path_buf(),
         vec![plan.root.clone()],
@@ -18317,6 +18354,7 @@ pub fn build_scan_roots_with_meta(
                         !source.full_scan,
                         true,
                         &mirror_path,
+                        source_ownership::native_owner_for_configured_remote_path(path),
                     ));
                     let mut scan_root = ScanRoot::remote(mirror_path, origin.clone(), platform);
                     scan_root.workspace_rewrites = workspace_rewrites.clone();
@@ -18346,6 +18384,7 @@ pub fn build_scan_roots_with_meta(
                         !source.full_scan,
                         false,
                         &local_path,
+                        None,
                     ));
                     let mut scan_root = ScanRoot::local(local_path);
                     scan_root.origin = origin.clone();
@@ -18439,6 +18478,15 @@ pub fn build_scan_roots_with_meta(
                             kind: source.kind,
                             host: source.host_label.clone(),
                         };
+                        metas.insert(configured_scan_root_meta(
+                            &source.id,
+                            "local",
+                            false,
+                            false,
+                            false,
+                            &mirror_path,
+                            source_ownership::native_owner_for_configured_remote_path(path),
+                        ));
                         let mut scan_root = ScanRoot::remote(mirror_path, origin, platform);
                         scan_root.workspace_rewrites = workspace_rewrites.clone();
                         roots.push(scan_root);
@@ -18464,6 +18512,7 @@ pub fn build_scan_roots_with_meta(
                             false,
                             false,
                             &local_path,
+                            None,
                         ));
                         let mut scan_root = ScanRoot::local(local_path);
                         scan_root.origin = origin;
@@ -18491,6 +18540,7 @@ pub fn build_scan_roots_with_meta(
                     false,
                     false,
                     &mirror_path,
+                    None,
                 ));
                 let mut scan_root = ScanRoot::remote(mirror_path, origin, platform);
                 scan_root.workspace_rewrites = workspace_rewrites;
@@ -18653,6 +18703,7 @@ fn configured_scan_root_meta(
     watermarks_enabled: bool,
     mirror_root: bool,
     root_path: &Path,
+    native_owner: Option<&str>,
 ) -> scan_root_meta::ScanRootMeta {
     let canonical_path = scan_root_meta::canonicalize_root_path(root_path);
     scan_root_meta::ScanRootMeta {
@@ -18663,6 +18714,7 @@ fn configured_scan_root_meta(
         source_name: source_name.to_string(),
         watermarks_enabled,
         mirror_root,
+        native_owner: native_owner.map(str::to_string),
     }
 }
 
@@ -18738,6 +18790,7 @@ fn home_root_metas(connector: &str) -> Vec<scan_root_meta::ScanRootMeta> {
             source_name: scan_root_meta::HOME_SOURCE_NAME.to_string(),
             watermarks_enabled: true,
             mirror_root: false,
+            native_owner: None,
         });
     }
     metas
@@ -26033,6 +26086,7 @@ mod tests {
                 source_name: scan_root_meta::HOME_SOURCE_NAME.to_string(),
                 watermarks_enabled: true,
                 mirror_root: false,
+                native_owner: None,
             },
             // No watermark, so the whole root is enumerated and the changed-file
             // criterion plays no part here.
@@ -26149,6 +26203,7 @@ mod tests {
                 source_name: source_name.to_string(),
                 watermarks_enabled: true,
                 mirror_root,
+                native_owner: None,
             },
             watermark,
             file_states: recorded
@@ -39580,6 +39635,7 @@ normalization="l2"
             source_name: "ivanmac".to_string(),
             watermarks_enabled: true,
             mirror_root: false,
+            native_owner: None,
         });
         let identity = ingest_identity_for_root(&root, &metas);
         assert_eq!(identity.identity_host, "ivanmac");
@@ -43427,7 +43483,7 @@ normalization="l2"
             assert!(index.get("one", &root_path).is_none());
             let meta = scan_root_meta::ScanRootMeta {
                 root_id: "cfg:one:exact".into(), origin_host: "precise-host".into(), readonly: true,
-                canonical_path: root_path.clone(), source_name: "one".into(), watermarks_enabled: false, mirror_root: true,
+                canonical_path: root_path.clone(), source_name: "one".into(), watermarks_enabled: false, mirror_root: true, native_owner: None,
             };
             index.insert(meta.clone());
             let plans = build(&index, true);
@@ -43532,6 +43588,7 @@ mod task35_watch_routing_tests {
             source_name: source_name.to_string(),
             watermarks_enabled: true,
             mirror_root: false,
+            native_owner: None,
         }
     }
 
@@ -43991,5 +44048,448 @@ mod task35_watch_routing_tests {
         ));
         assert!(should_skip_by_session_allowlist("claude_code", None));
         assert_eq!(last_index_session_allowlist_skipped(), 2);
+    }
+
+    mod remote_mirror_root_ownership_tests {
+        use super::*;
+        use crate::sources::sync::mirror_path_under;
+
+        struct ScopedSourcesConfigEnv {
+            prev_xdg: Option<std::ffi::OsString>,
+            prev_ignore: Option<std::ffi::OsString>,
+        }
+
+        impl ScopedSourcesConfigEnv {
+            fn install(xdg_config_home: &Path) -> Self {
+                let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+                let prev_ignore = std::env::var_os("CASS_IGNORE_SOURCES_CONFIG");
+                unsafe {
+                    std::env::set_var("XDG_CONFIG_HOME", xdg_config_home);
+                    std::env::remove_var("CASS_IGNORE_SOURCES_CONFIG");
+                }
+                Self {
+                    prev_xdg,
+                    prev_ignore,
+                }
+            }
+        }
+
+        impl Drop for ScopedSourcesConfigEnv {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev_xdg {
+                        Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                        None => std::env::remove_var("XDG_CONFIG_HOME"),
+                    }
+                    match &self.prev_ignore {
+                        Some(v) => std::env::set_var("CASS_IGNORE_SOURCES_CONFIG", v),
+                        None => std::env::remove_var("CASS_IGNORE_SOURCES_CONFIG"),
+                    }
+                }
+            }
+        }
+
+        fn write_remote_sources_toml(xdg: &Path, source_name: &str, paths: &[&str]) {
+            let cass_cfg_dir = xdg.join("cass");
+            std::fs::create_dir_all(&cass_cfg_dir).expect("create cass config dir");
+            let paths_toml = paths
+                .iter()
+                .map(|p| format!("\"{p}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let content = format!(
+                "[[sources]]\nname = \"{source_name}\"\ntype = \"ssh\"\nhost = \"{source_name}\"\norigin_host = \"{source_name}\"\npaths = [{paths_toml}]\n"
+            );
+            std::fs::write(cass_cfg_dir.join("sources.toml"), content).expect("write sources.toml");
+        }
+
+        fn run_configured_root_scan_for(
+            connector_name: &'static str,
+            data_dir: &Path,
+            storage: &FrankenStorage,
+            plans: &HashMap<&'static str, ConnectorRootPlans>,
+            root: &ScanRoot,
+        ) -> (RootScanOutcome, Vec<(String, NormalizedConversation)>) {
+            let (_, factory) = get_connector_factories()
+                .into_iter()
+                .find(|(slug, _)| *slug == connector_name)
+                .expect("registered connector");
+            let connector = factory();
+            let plan = plans
+                .get(connector_name)
+                .and_then(|cp| cp.configured_for(root))
+                .expect("configured root plan");
+            let active_filter = ActiveSessionSourceFilter::default();
+            let mut ingested = Vec::new();
+            let (outcome, fatal) = run_local_root_scan(
+                connector.as_ref(),
+                connector_name,
+                data_dir,
+                plan,
+                &[],
+                &active_filter,
+                &mut |_root, meta, conv| {
+                    ingested.push((meta.origin_host.clone(), conv));
+                    Ok(())
+                },
+            );
+            assert!(fatal.is_none(), "unexpected fatal error: {fatal:?}");
+            let _ = storage;
+            (outcome, ingested)
+        }
+
+        fn sample_antigravity_transcript() -> &'static str {
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-10T10:00:00Z","content":"<USER_REQUEST>\nVerify remote mirror root ownership\n</USER_REQUEST>"}"#, "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-10T10:00:02Z","model":"synthetic-model","content":"Ownership unified cleanly."}"#, "\n",
+            )
+        }
+
+        fn sample_pi_session() -> &'static str {
+            concat!(
+                r#"{"type":"session","id":"22222222-2222-4222-8222-222222222222","timestamp":"2026-01-10T10:30:00.000Z","cwd":"/workspace/demo","provider":"synthetic","modelId":"synthetic-model","thinkingLevel":"low"}"#, "\n",
+                r#"{"type":"message","timestamp":"2026-01-10T10:30:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Check pi mirror ownership"}],"timestamp":1768041001000}}"#, "\n",
+                r#"{"type":"message","timestamp":"2026-01-10T10:30:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Pi session scanned cleanly."}],"timestamp":1768041002000}}"#, "\n",
+            )
+        }
+
+        #[test]
+        #[serial]
+        fn remote_mirror_antigravity_brain_aux_json_does_not_fail_unresolved() {
+            let temp = TempDir::new().expect("tempdir");
+            let xdg = temp.path().join("xdg");
+            let data_dir = temp.path().join("data");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+
+            let raw_path = "~/.gemini/antigravity-cli/brain";
+            write_remote_sources_toml(&xdg, "remote-box", &[raw_path]);
+            let mirror_root = data_dir.join("remotes/remote-box/mirror");
+            let mirror_dir = mirror_path_under(&mirror_root, raw_path);
+            let conv_dir = mirror_dir.join("11111111-1111-4111-8111-111111111111");
+            write_fixture(
+                &conv_dir.join(".system_generated/logs/transcript_full.jsonl"),
+                sample_antigravity_transcript(),
+            );
+            write_fixture(
+                &conv_dir.join(".system_generated/logs/transcript.jsonl"),
+                sample_antigravity_transcript(),
+            );
+            write_fixture(
+                &conv_dir.join(".system_generated/steps/001/metadata.json"),
+                r#"{"step":1,"status":"ok"}"#,
+            );
+            write_fixture(
+                &conv_dir.join(".system_generated/steps/002/trace.jsonl"),
+                "{\"trace\":true}\n",
+            );
+
+            let _env = ScopedSourcesConfigEnv::install(&xdg);
+            let storage = FrankenStorage::open(&data_dir.join("agent_search.db")).expect("db");
+            let (roots, metas) = build_scan_roots_with_meta(&storage, &data_dir);
+            let remote_roots: Vec<ScanRoot> = roots
+                .into_iter()
+                .filter(|r| r.origin.source_id == "remote-box")
+                .collect();
+            assert_eq!(remote_roots.len(), 1, "expected 1 remote antigravity mirror root");
+
+            let factories = get_connector_factories();
+            let plans = build_connector_root_plans(
+                &storage,
+                &factories,
+                &remote_roots,
+                &metas,
+                true,
+                &data_dir,
+            )
+            .expect("build plans");
+
+            let (claude_out, claude_convs) = run_configured_root_scan_for(
+                "claude",
+                &data_dir,
+                &storage,
+                &plans,
+                &remote_roots[0],
+            );
+            assert!(
+                claude_out.succeeded && claude_out.error.is_none(),
+                "claude must not fail with source_ownership_unresolved on antigravity mirror: {claude_out:?}"
+            );
+            assert!(claude_convs.is_empty(), "claude must ingest 0 conversations from antigravity mirror");
+
+            let (agy_out, agy_convs) = run_configured_root_scan_for(
+                "antigravity",
+                &data_dir,
+                &storage,
+                &plans,
+                &remote_roots[0],
+            );
+            assert!(
+                agy_out.succeeded && agy_out.error.is_none(),
+                "antigravity must succeed cleanly on its remote mirror: {agy_out:?}"
+            );
+            assert_eq!(agy_convs.len(), 1, "antigravity must ingest the synthetic session");
+            assert_eq!(agy_convs[0].0, "remote-box");
+            assert_eq!(
+                agy_convs[0].1.external_id.as_deref(),
+                Some("11111111-1111-4111-8111-111111111111")
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn remote_mirror_antigravity_only_aux_json_never_falls_through_to_claude() {
+            let temp = TempDir::new().expect("tempdir");
+            let xdg = temp.path().join("xdg");
+            let data_dir = temp.path().join("data");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+
+            let raw_path = "~/.gemini/antigravity-cli/brain";
+            write_remote_sources_toml(&xdg, "remote-box", &[raw_path]);
+            let mirror_root = data_dir.join("remotes/remote-box/mirror");
+            let mirror_dir = mirror_path_under(&mirror_root, raw_path);
+            write_fixture(
+                &mirror_dir.join("11111111-1111-4111-8111-111111111111/.system_generated/steps/001/aux.json"),
+                r#"{"aux":true}"#,
+            );
+
+            let _env = ScopedSourcesConfigEnv::install(&xdg);
+            let storage = FrankenStorage::open(&data_dir.join("agent_search.db")).expect("db");
+            let (roots, metas) = build_scan_roots_with_meta(&storage, &data_dir);
+            let remote_roots: Vec<ScanRoot> = roots
+                .into_iter()
+                .filter(|r| r.origin.source_id == "remote-box")
+                .collect();
+            assert_eq!(remote_roots.len(), 1);
+
+            let factories = get_connector_factories();
+            let plans = build_connector_root_plans(
+                &storage,
+                &factories,
+                &remote_roots,
+                &metas,
+                true,
+                &data_dir,
+            )
+            .expect("build plans");
+
+            let (claude_out, claude_convs) = run_configured_root_scan_for(
+                "claude",
+                &data_dir,
+                &storage,
+                &plans,
+                &remote_roots[0],
+            );
+            assert!(
+                claude_out.succeeded && claude_out.error.is_none(),
+                "claude must skip empty antigravity mirror cleanly even with aux.json: {claude_out:?}"
+            );
+            assert!(claude_convs.is_empty());
+        }
+
+        #[test]
+        #[serial]
+        fn remote_mirror_pi_agent_sessions_aux_json_does_not_fail_unresolved() {
+            let temp = TempDir::new().expect("tempdir");
+            let xdg = temp.path().join("xdg");
+            let data_dir = temp.path().join("data");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+
+            let raw_path = "~/.pi/agent/sessions";
+            write_remote_sources_toml(&xdg, "remote-box", &[raw_path]);
+            let mirror_root = data_dir.join("remotes/remote-box/mirror");
+            let mirror_dir = mirror_path_under(&mirror_root, raw_path);
+            write_fixture(
+                &mirror_dir.join("--home-alice-demo--/2026-01-10T10-30-00-000Z_22222222-2222-4222-8222-222222222222.jsonl"),
+                sample_pi_session(),
+            );
+            write_fixture(
+                &mirror_dir.join("--home-alice-demo--/aux_state.json"),
+                r#"{"aux":"pi_helper"}"#,
+            );
+
+            let _env = ScopedSourcesConfigEnv::install(&xdg);
+            let storage = FrankenStorage::open(&data_dir.join("agent_search.db")).expect("db");
+            let (roots, metas) = build_scan_roots_with_meta(&storage, &data_dir);
+            let remote_roots: Vec<ScanRoot> = roots
+                .into_iter()
+                .filter(|r| r.origin.source_id == "remote-box")
+                .collect();
+            assert_eq!(remote_roots.len(), 1);
+
+            let factories = get_connector_factories();
+            let plans = build_connector_root_plans(
+                &storage,
+                &factories,
+                &remote_roots,
+                &metas,
+                true,
+                &data_dir,
+            )
+            .expect("build plans");
+
+            let (claude_out, claude_convs) = run_configured_root_scan_for(
+                "claude",
+                &data_dir,
+                &storage,
+                &plans,
+                &remote_roots[0],
+            );
+            assert!(
+                claude_out.succeeded && claude_out.error.is_none(),
+                "claude must not fail on pi_agent remote mirror: {claude_out:?}"
+            );
+            assert!(claude_convs.is_empty());
+
+            let (pi_out, pi_convs) = run_configured_root_scan_for(
+                "pi_agent",
+                &data_dir,
+                &storage,
+                &plans,
+                &remote_roots[0],
+            );
+            assert!(
+                pi_out.succeeded && pi_out.error.is_none(),
+                "pi_agent must succeed on its remote mirror: {pi_out:?}"
+            );
+            assert_eq!(pi_convs.len(), 1);
+            assert_eq!(pi_convs[0].0, "remote-box");
+        }
+
+        #[test]
+        #[serial]
+        fn remote_mirror_claude_projects_flattened_preserves_owner_and_rejects_codex_collision() {
+            let temp = TempDir::new().expect("tempdir");
+            let xdg = temp.path().join("xdg");
+            let data_dir = temp.path().join("data");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+
+            let raw_path = "~/.claude/projects";
+            write_remote_sources_toml(&xdg, "remote-box", &[raw_path]);
+            let mirror_root = data_dir.join("remotes/remote-box/mirror");
+            let mirror_dir = mirror_path_under(&mirror_root, raw_path);
+            let claude_file = mirror_dir.join("-home-alice-demo/33333333-3333-4333-8333-333333333333.jsonl");
+            write_fixture(
+                &claude_file,
+                concat!(
+                    r#"{"type":"user","timestamp":"2026-01-10T11:00:00Z","cwd":"/workspace/demo","sessionId":"33333333-3333-4333-8333-333333333333","message":{"role":"user","content":"Hello from remote claude"}}"#, "\n",
+                    r#"{"type":"assistant","timestamp":"2026-01-10T11:00:01Z","cwd":"/workspace/demo","sessionId":"33333333-3333-4333-8333-333333333333","message":{"role":"assistant","content":[{"type":"text","text":"Hi from remote claude"}]}}"#, "\n",
+                ),
+            );
+
+            let _env = ScopedSourcesConfigEnv::install(&xdg);
+            let storage = FrankenStorage::open(&data_dir.join("agent_search.db")).expect("db");
+            let (roots, metas) = build_scan_roots_with_meta(&storage, &data_dir);
+            let remote_roots: Vec<ScanRoot> = roots
+                .into_iter()
+                .filter(|r| r.origin.source_id == "remote-box")
+                .collect();
+            assert_eq!(remote_roots.len(), 1);
+
+            let factories = get_connector_factories();
+            let plans = build_connector_root_plans(
+                &storage,
+                &factories,
+                &remote_roots,
+                &metas,
+                true,
+                &data_dir,
+            )
+            .expect("build plans");
+
+            let (claude_out, claude_convs) = run_configured_root_scan_for(
+                "claude",
+                &data_dir,
+                &storage,
+                &plans,
+                &remote_roots[0],
+            );
+            assert!(
+                claude_out.succeeded && claude_out.error.is_none(),
+                "flattened remote ~/.claude/projects mirror must preserve claude ownership: {claude_out:?}"
+            );
+            assert_eq!(claude_convs.len(), 1);
+            assert_eq!(claude_convs[0].0, "remote-box");
+
+            // Drop a Codex rollout file into the Claude mirror: must still fail closed as Ambiguous.
+            write_fixture(
+                &mirror_dir.join("rollout-2026-01-10T11-05-00-44444444-4444-4444-8444-444444444444.jsonl"),
+                r#"{"type":"session_meta","payload":{"id":"44444444-4444-4444-8444-444444444444"}}"#,
+            );
+            let plans_collision = build_connector_root_plans(
+                &storage,
+                &factories,
+                &remote_roots,
+                &metas,
+                true,
+                &data_dir,
+            )
+            .expect("build collision plans");
+            let (collision_out, _) = run_configured_root_scan_for(
+                "claude",
+                &data_dir,
+                &storage,
+                &plans_collision,
+                &remote_roots[0],
+            );
+            assert!(
+                !collision_out.succeeded
+                    && collision_out
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("source_ownership_ambiguous=1")),
+                "codex rollout inside remote claude mirror must still fail closed as ambiguous: {collision_out:?}"
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn remote_mirror_unrecognized_and_bare_gemini_parent_keep_fail_closed() {
+            let temp = TempDir::new().expect("tempdir");
+            let xdg = temp.path().join("xdg");
+            let data_dir = temp.path().join("data");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+
+            let raw_paths = ["~/shared-agent-archive", "~/.gemini"];
+            write_remote_sources_toml(&xdg, "remote-box", &raw_paths);
+            let mirror_root = data_dir.join("remotes/remote-box/mirror");
+            for raw in raw_paths {
+                let mirror_dir = mirror_path_under(&mirror_root, raw);
+                write_fixture(&mirror_dir.join("stray.json"), r#"{"unowned":true}"#);
+            }
+
+            let _env = ScopedSourcesConfigEnv::install(&xdg);
+            let storage = FrankenStorage::open(&data_dir.join("agent_search.db")).expect("db");
+            let (roots, metas) = build_scan_roots_with_meta(&storage, &data_dir);
+            let remote_roots: Vec<ScanRoot> = roots
+                .into_iter()
+                .filter(|r| r.origin.source_id == "remote-box")
+                .collect();
+            assert_eq!(remote_roots.len(), 2);
+
+            let factories = get_connector_factories();
+            let plans = build_connector_root_plans(
+                &storage,
+                &factories,
+                &remote_roots,
+                &metas,
+                true,
+                &data_dir,
+            )
+            .expect("build plans");
+
+            for root in &remote_roots {
+                let (claude_out, _) =
+                    run_configured_root_scan_for("claude", &data_dir, &storage, &plans, root);
+                assert!(
+                    !claude_out.succeeded
+                        && claude_out
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("source_ownership_unresolved=1")),
+                    "unrecognized/shared remote mirror {:?} must fail closed: {claude_out:?}",
+                    root.path
+                );
+            }
+        }
     }
 }

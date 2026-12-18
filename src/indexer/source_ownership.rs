@@ -31,6 +31,112 @@ pub(crate) fn is_arbitrated_connector(name: &str) -> bool {
     matches!(name, CLAUDE | CODEX)
 }
 
+/// Infer the exclusive registered connector slug (`get_connector_factories()`
+/// key) for a configured remote source path before mirror-directory flattening,
+/// or `None` for custom, shared, or ambiguous paths.
+///
+/// Remote mirrors flatten a configured path such as
+/// `~/.gemini/antigravity-cli/brain` or `~/.pi/agent/sessions` into
+/// `<mirror_root>/<safe_dirname>`, stripping the original path hierarchy that
+/// identifies the tool-native root. Recovering the owner from the original
+/// configured path lets exclusive remote mirrors follow the same single-owner
+/// contract as local native roots, while unrecognized, shared, or multi-tool
+/// paths (including bare `~/.gemini`, which is the shared parent of both
+/// `gemini` and `antigravity`) stay `None` and run full multi-connector
+/// arbitration with fail-closed guards.
+pub(crate) fn native_owner_for_configured_remote_path(
+    configured_path: &str,
+) -> Option<&'static str> {
+    let trimmed = configured_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for raw in trimmed.split(['/', '\\']) {
+        if raw.is_empty() || raw == "." {
+            continue;
+        }
+        if raw == ".." {
+            return None;
+        }
+        segments.push(raw);
+    }
+    if segments.first() == Some(&"~") {
+        segments.remove(0);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    let names: Vec<Option<&str>> = segments.iter().copied().map(Some).collect();
+    let mut owners: BTreeSet<&'static str> = BTreeSet::new();
+
+    if CLAUDE_ANCHORS
+        .iter()
+        .any(|(first, second)| adjacent_component_pair(&names, first, second).is_some())
+        || CLAUDE_SESSION_DIRS
+            .iter()
+            .any(|dir| contains_component(&names, dir))
+    {
+        owners.insert(CLAUDE);
+    }
+    if adjacent_component_pair(&names, ".codex", "sessions").is_some()
+        || adjacent_component_pair(&names, ".codex", "archived_sessions").is_some()
+    {
+        owners.insert(CODEX);
+    }
+    if adjacent_component_pair(&names, ".gemini", "antigravity-cli").is_some() {
+        owners.insert(ANTIGRAVITY_FOR_PATH_EVIDENCE);
+    }
+    if adjacent_component_pair(&names, ".gemini", "tmp").is_some() {
+        owners.insert(GEMINI_FOR_PATH_EVIDENCE);
+    }
+    if adjacent_component_pair(&names, ".pi", "agent").is_some() {
+        owners.insert("pi_agent");
+    }
+    if contains_component(&names, "saoudrizwan.claude-dev")
+        || contains_component(&names, "rooveterinaryinc.roo-cline")
+    {
+        owners.insert("cline");
+    }
+    if contains_component(&names, "com.openai.chat") {
+        owners.insert("chatgpt");
+    }
+    if adjacent_component_pair(&names, "opencode", "storage").is_some() {
+        owners.insert("opencode");
+    }
+    if adjacent_component_pair(&names, ".goose", "sessions").is_some() {
+        owners.insert("goose");
+    }
+    if segments.last() == Some(&".aider.chat.history.md") {
+        owners.insert("aider");
+    }
+    if contains_component(&names, "sourcegraph.amp") {
+        owners.insert("amp");
+    }
+    if adjacent_component_pair(&names, ".clawdbot", "sessions").is_some() {
+        owners.insert("clawdbot");
+    }
+    if adjacent_component_pair(&names, ".factory", "sessions").is_some() {
+        owners.insert("factory");
+    }
+    if adjacent_component_triple(&names, ".vibe", "logs", "session").is_some() {
+        owners.insert("vibe");
+    }
+    if adjacent_component_pair(&names, ".openclaw", "agents").is_some()
+        || adjacent_component_pair(&names, ".openclaw", "sessions").is_some()
+    {
+        owners.insert("openclaw");
+    }
+
+    if owners.len() != 1 {
+        return None;
+    }
+    let owner = owners.into_iter().next()?;
+    registry_slugs().contains(owner).then_some(owner)
+}
+
 /// Connector slug whose native chat layout is path evidence in its own right.
 const GEMINI_FOR_PATH_EVIDENCE: &str = "gemini";
 
@@ -500,6 +606,18 @@ fn adjacent_component_pair(names: &[Option<&str>], first: &str, second: &str) ->
     names
         .windows(2)
         .position(|pair| pair[0] == Some(first) && pair[1] == Some(second))
+}
+
+/// Index of the start of an adjacent `first`/`second`/`third` component triple.
+fn adjacent_component_triple(
+    names: &[Option<&str>],
+    first: &str,
+    second: &str,
+    third: &str,
+) -> Option<usize> {
+    names.windows(3).position(|triple| {
+        triple[0] == Some(first) && triple[1] == Some(second) && triple[2] == Some(third)
+    })
 }
 
 fn contains_component(names: &[Option<&str>], name: &str) -> bool {
@@ -1531,6 +1649,108 @@ mod partition_tests {
         assert_eq!(
             decide(&disabled_partition, compact_transcript.to_str().unwrap()),
             SourceOwnershipDecision::Unresolved
+        );
+    }
+
+    #[test]
+    fn configured_remote_path_native_owner_resolution_is_strict_and_conflict_safe() {
+        // Exclusive native layouts resolve to their registered connector slug.
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.claude/projects"),
+            Some("claude")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("/srv/workspaces/demo/.claude/projects/"),
+            Some("claude")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.config/claude-code/projects"),
+            Some("claude")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path(
+                "~/Library/Application Support/Claude/claude-code-sessions"
+            ),
+            Some("claude")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.codex/sessions"),
+            Some("codex")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.codex/archived_sessions"),
+            Some("codex")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.gemini/antigravity-cli"),
+            Some("antigravity")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.gemini/antigravity-cli/brain"),
+            Some("antigravity")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.gemini/antigravity-cli/conversations"),
+            Some("antigravity")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.gemini/tmp"),
+            Some("gemini")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.pi/agent/sessions"),
+            Some("pi_agent")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.pi/agent"),
+            Some("pi_agent")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path(
+                "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev"
+            ),
+            Some("cline")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.local/share/opencode/storage"),
+            Some("opencode")
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("C:\\Users\\alice\\.codex\\sessions"),
+            Some("codex")
+        );
+
+        // Shared, bare-parent, unrecognized, traversal, or multi-owner paths stay None.
+        assert_eq!(native_owner_for_configured_remote_path(""), None);
+        assert_eq!(native_owner_for_configured_remote_path("~"), None);
+        assert_eq!(native_owner_for_configured_remote_path("~/"), None);
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.gemini"),
+            None,
+            "bare ~/.gemini is the shared parent of both gemini and antigravity"
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/shared-agent-archive"),
+            None
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("/srv/backups/misc"),
+            None
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.claude/projects/.codex/sessions"),
+            None,
+            "conflicting tool anchors must remain None for fail-closed arbitration"
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.claude/projects/../other"),
+            None,
+            "parent traversal components must never claim native ownership"
+        );
+        assert_eq!(
+            native_owner_for_configured_remote_path("~/.claude/projects/antigravity-cli"),
+            Some("claude"),
+            "bare antigravity-cli without .gemini parent must not conflict with .claude/projects"
         );
     }
 }

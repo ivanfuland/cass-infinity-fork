@@ -240,7 +240,7 @@ fn write_shape(out: &Path, shape: Shape) -> anyhow::Result<(usize, usize, usize)
 fn write_sources_toml(out: &Path) -> anyhow::Result<()> {
     let mut source = SourceDefinition::local("mem-fixture");
     source.paths = vec![out.join(".claude").to_string_lossy().to_string()];
-    let config = coding_agent_search::sources::config::SourcesConfig { sources: vec![source], disabled_agents: Vec::new() };
+    let config = coding_agent_search::sources::config::SourcesConfig { sources: vec![source], disabled_agents: Vec::new(), session_allowlist_file: None };
     let text = toml::to_string_pretty(&config)?;
     std::fs::write(out.join("sources.toml"), text)?;
     Ok(())

@@ -1004,6 +1004,7 @@ impl DoctorFixtureFactory {
         let sources_config = SourcesConfig {
             sources: vec![work_laptop, stale_server, retired_laptop, offline_server],
             disabled_agents: Vec::new(),
+            session_allowlist_file: None,
         };
         let sources_config_path = self.home_dir.join("cass/sources.toml");
         sources_config
