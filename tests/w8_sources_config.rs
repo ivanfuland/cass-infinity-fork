@@ -164,6 +164,7 @@ fn duplicate_path_rejected() {
     let config = SourcesConfig {
         sources: vec![tilde, absolute],
         disabled_agents: vec![],
+        session_allowlist_file: None,
     };
 
     let message = config

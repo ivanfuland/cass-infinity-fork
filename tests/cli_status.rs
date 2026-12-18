@@ -123,6 +123,7 @@ fn write_remote_source_config(config_home: &Path) {
     SourcesConfig {
         sources: vec![source],
         disabled_agents: Vec::new(),
+        session_allowlist_file: None,
     }
     .save_to(&config_home.join("cass/sources.toml"))
     .expect("write sources config");

@@ -83,6 +83,11 @@ pub struct ScanRootMeta {
     /// `LocalRootPlan`: a `full_scan` mirror keeps the baseline full-root scan
     /// and never consults it.
     pub mirror_root: bool,
+    /// Exclusive registered connector slug (`get_connector_factories()` key)
+    /// inferred from a remote source's original configured path before
+    /// mirror-directory flattening, or `None` for local/custom/shared roots
+    /// that keep full multi-connector ownership arbitration.
+    pub native_owner: Option<String>,
 }
 
 impl ScanRootMeta {
@@ -298,6 +303,7 @@ mod tests {
             source_name: "laptop".to_string(),
             watermarks_enabled: true,
             mirror_root: false,
+            native_owner: None,
         };
 
         let mut index = ScanRootMetaIndex::new();
@@ -326,6 +332,7 @@ mod tests {
             source_name: "laptop".to_string(),
             watermarks_enabled: true,
             mirror_root: false,
+            native_owner: None,
         });
         let mut homes = ScanRootMetaIndex::new();
         homes.insert(ScanRootMeta {
@@ -336,6 +343,7 @@ mod tests {
             source_name: HOME_SOURCE_NAME.to_string(),
             watermarks_enabled: true,
             mirror_root: false,
+            native_owner: None,
         });
 
         configured.merge(&homes);
