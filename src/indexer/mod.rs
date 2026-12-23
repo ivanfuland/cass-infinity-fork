@@ -8042,7 +8042,7 @@ fn spawn_connector_producer(
                 );
             }
             let ctx = crate::connectors::ScanContext::with_roots(
-                root.path.clone(),
+                config.data_dir.clone(),
                 vec![root.clone()],
                 root_since_ts,
             );
@@ -9162,7 +9162,7 @@ fn run_batch_index_with_connector_factories(
                             );
                         }
                         let ctx = crate::connectors::ScanContext::with_roots(
-                            root.path.clone(),
+                            opts.data_dir.clone(),
                             vec![root.clone()],
                             root_since_ts,
                         );
@@ -10303,7 +10303,7 @@ fn run_local_root_scan_inner(
     }
 
     let ownership_enforced = plan_enforces_ownership(plan);
-    let (mut ctx, scanned_files) = if plan.watermark.is_some() {
+    let (ctx, scanned_files) = if plan.watermark.is_some() {
         let scanned: Vec<(String, i64, i64)> = metadata_selected
             .iter()
             .map(|(relative, size, mtime, _)| (relative.clone(), *size, *mtime))
@@ -10314,7 +10314,7 @@ fn run_local_root_scan_inner(
             .collect();
         (
             crate::connectors::ScanContext::with_roots(
-                plan.root.path.clone(),
+                data_dir.to_path_buf(),
                 file_roots,
                 Some(0),
             ),
@@ -10333,7 +10333,7 @@ fn run_local_root_scan_inner(
                 .map(|(_, _, _, path)| plan.root.with_path(path.clone()))
                 .collect();
             crate::connectors::ScanContext::with_roots(
-                plan.root.path.clone(),
+                data_dir.to_path_buf(),
                 file_roots,
                 None,
             )
@@ -10343,11 +10343,6 @@ fn run_local_root_scan_inner(
         (ctx, scanned)
     };
 
-    if ownership_enforced && connector_name == "gemini" && plan.watermark.is_some() {
-        if let Some(root) = ctx.scan_roots.first() {
-            ctx.data_dir = root.path.clone();
-        }
-    }
     let selected_sources: Vec<_> = discovered.iter().filter(|source| {
         plan.watermark.is_none() || metadata_selected.iter().any(|(_, _, _, path)| path == &source.source_path)
     }).cloned().collect();
@@ -17098,10 +17093,10 @@ fn reindex_paths_with_semantic_delta(
                 .iter()
                 .map(|source| root.with_path(source.source_path.clone()))
                 .collect();
-            crate::connectors::ScanContext::with_roots(root.path.clone(), file_roots, since_ts)
+            crate::connectors::ScanContext::with_roots(opts.data_dir.clone(), file_roots, since_ts)
         } else {
             crate::connectors::ScanContext::with_roots(
-                root.path.clone(),
+                opts.data_dir.clone(),
                 vec![root.clone()],
                 since_ts,
             )
@@ -44145,12 +44140,197 @@ mod task35_watch_routing_tests {
             )
         }
 
+        fn file_stamp(path: &Path) -> (i64, i64) {
+            let metadata = std::fs::metadata(path).expect("fixture metadata");
+            let modified = metadata
+                .modified()
+                .expect("fixture mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("mtime after epoch")
+                .as_millis();
+            (
+                i64::try_from(metadata.len()).expect("fixture size"),
+                i64::try_from(modified).expect("fixture mtime ms"),
+            )
+        }
+
         fn sample_pi_session() -> &'static str {
             concat!(
                 r#"{"type":"session","id":"22222222-2222-4222-8222-222222222222","timestamp":"2026-01-10T10:30:00.000Z","cwd":"/workspace/demo","provider":"synthetic","modelId":"synthetic-model","thinkingLevel":"low"}"#, "\n",
                 r#"{"type":"message","timestamp":"2026-01-10T10:30:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Check pi mirror ownership"}],"timestamp":1768041001000}}"#, "\n",
                 r#"{"type":"message","timestamp":"2026-01-10T10:30:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Pi session scanned cleanly."}],"timestamp":1768041002000}}"#, "\n",
             )
+        }
+
+        #[test]
+        #[serial]
+        fn remote_mirror_pi_agent_incremental_single_file_root_uses_cass_data_dir() {
+            let temp = TempDir::new().expect("tempdir");
+            let data_dir = temp.path().join("cass-data");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+            let mirror_root = temp.path().join(".pi_agent_sessions_deadbeef");
+            let workspace = mirror_root.join("--Users-dev-proj--");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            let session = sample_pi_session();
+            for suffix in ["old-a", "old-b", "old-c", "old-d", "new"] {
+                write_fixture(
+                    &workspace.join(format!("2026-01-10T10-30-00_{suffix}.jsonl")),
+                    session,
+                );
+            }
+            let new_path = workspace.join("2026-01-10T10-30-00_new.jsonl");
+            let root = ScanRoot::remote(mirror_root.clone(), Origin::remote("remote-host"), None);
+            let canonical_path = scan_root_meta::canonicalize_root_path(&mirror_root);
+            let root_id = scan_root_meta::config_root_id("remote-host", &canonical_path);
+            let old_states = ["old-a", "old-b", "old-c", "old-d"]
+                .into_iter()
+                .map(|suffix| {
+                    let path = workspace.join(format!("2026-01-10T10-30-00_{suffix}.jsonl"));
+                    (
+                        format!("--Users-dev-proj--/2026-01-10T10-30-00_{suffix}.jsonl"),
+                        file_stamp(&path),
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            let factories = get_connector_factories();
+            let ownership = Arc::new(prepare_root_ownership(
+                &data_dir,
+                &root,
+                Some("pi_agent"),
+                &factories,
+            ));
+            assert!(
+                ownership.partition.is_ok(),
+                "synthetic ownership must resolve: {ownership:?}"
+            );
+            let plan = LocalRootPlan {
+                root: root.clone(),
+                meta: scan_root_meta::ScanRootMeta {
+                    root_id: root_id.clone(),
+                    origin_host: "remote-host".to_string(),
+                    readonly: true,
+                    canonical_path,
+                    source_name: "remote-host".to_string(),
+                    watermarks_enabled: true,
+                    mirror_root: true,
+                    native_owner: Some("pi_agent".to_string()),
+                },
+                watermark: Some(1),
+                file_states: old_states,
+                legacy_unfinished_source_locators: HashSet::new(),
+                ownership: Some(ownership),
+            };
+            let connector = crate::connectors::pi_agent::PiAgentConnector::new();
+            let mut conversations = Vec::new();
+            let (outcome, fatal) = run_local_root_scan(
+                &connector,
+                "pi_agent",
+                &data_dir,
+                &plan,
+                &[],
+                &ActiveSessionSourceFilter::default(),
+                &mut |_root, _meta, conversation| {
+                    conversations.push(conversation);
+                    Ok(())
+                },
+            );
+            assert!(fatal.is_none(), "unexpected fatal scan error: {fatal:?}");
+            assert!(
+                outcome.succeeded,
+                "incremental pi scan must succeed: {outcome:?}"
+            );
+            assert_eq!(outcome.error, None);
+            assert_eq!(conversations.len(), 1, "only the new file may be indexed");
+            assert_eq!(conversations[0].source_path, new_path);
+            assert_eq!(outcome.files.len(), 1, "only the new file is handed to FAD");
+            assert_eq!(
+                outcome.files[0].0,
+                "--Users-dev-proj--/2026-01-10T10-30-00_new.jsonl"
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn remote_mirror_gemini_multi_file_incremental_scan_has_no_data_dir_leak() {
+            let temp = TempDir::new().expect("tempdir");
+            let data_dir = temp.path().join("cass-data");
+            std::fs::create_dir_all(&data_dir).expect("data dir");
+            let mirror_root = temp.path().join(".gemini/tmp/hash");
+            let chats = mirror_root.join("chats");
+            std::fs::create_dir_all(&chats).expect("gemini chats");
+            let session = |id: &str| {
+                format!(
+                    r#"{{"sessionId":"{id}","projectHash":"hash","messages":[{{"type":"user","content":"hello"}}]}}"#
+                )
+            };
+            for (name, id) in [
+                ("session-old.json", "old"),
+                ("session-new-a.json", "new-a"),
+                ("session-new-b.json", "new-b"),
+            ] {
+                write_fixture(&chats.join(name), &session(id));
+            }
+            let root = ScanRoot::remote(mirror_root.clone(), Origin::remote("remote-host"), None);
+            let canonical_path = scan_root_meta::canonicalize_root_path(&mirror_root);
+            let root_id = scan_root_meta::config_root_id("remote-host", &canonical_path);
+            let old_path = chats.join("session-old.json");
+            let ownership = Arc::new(prepare_root_ownership(
+                &data_dir,
+                &root,
+                Some("gemini"),
+                &get_connector_factories(),
+            ));
+            assert!(
+                ownership.partition.is_ok(),
+                "synthetic Gemini ownership must resolve: {ownership:?}"
+            );
+            let plan = LocalRootPlan {
+                root: root.clone(),
+                meta: scan_root_meta::ScanRootMeta {
+                    root_id,
+                    origin_host: "remote-host".to_string(),
+                    readonly: true,
+                    canonical_path,
+                    source_name: "remote-host".to_string(),
+                    watermarks_enabled: true,
+                    mirror_root: true,
+                    native_owner: Some("gemini".to_string()),
+                },
+                watermark: Some(1),
+                file_states: HashMap::from([(
+                    "chats/session-old.json".to_string(),
+                    file_stamp(&old_path),
+                )]),
+                legacy_unfinished_source_locators: HashSet::new(),
+                ownership: Some(ownership),
+            };
+            let connector = crate::connectors::gemini::GeminiConnector::new();
+            let mut conversations = Vec::new();
+            let (outcome, fatal) = run_local_root_scan(
+                &connector,
+                "gemini",
+                &data_dir,
+                &plan,
+                &[],
+                &ActiveSessionSourceFilter::default(),
+                &mut |_root, _meta, conversation| {
+                    conversations.push(conversation);
+                    Ok(())
+                },
+            );
+            assert!(fatal.is_none(), "unexpected fatal scan error: {fatal:?}");
+            assert!(
+                outcome.succeeded,
+                "Gemini incremental scan must succeed: {outcome:?}"
+            );
+            assert_eq!(outcome.error, None);
+            assert_eq!(conversations.len(), 2, "both new files must be indexed");
+            assert_eq!(outcome.files.len(), 2);
+            assert!(
+                conversations
+                    .iter()
+                    .all(|conversation| conversation.external_id.as_deref() != Some("old"))
+            );
         }
 
         #[test]
