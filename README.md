@@ -3056,7 +3056,7 @@ Update check state is stored in the data directory:
 
 | Dependency | Pinned source |
 |------------|-----------------|
-| `franken-agent-detection` | `0.1.10 @ 78221e3ecb194c4cf0dd1b1358e8f4a4d1612a59` (fork: ivanfuland/my_franken_agent_detection, main) |
+| `franken-agent-detection` | `0.1.10 @ 610141c9c5be9284db34e4731f6c8f79fdab5d79` (fork: ivanfuland/my_franken_agent_detection, main) |
 | `asupersync` | `=0.3.5` |
 | `frankentui` | `5f78cfa0` |
 | `toon` (`tru`) | `5669b72a` |
